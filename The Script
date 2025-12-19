@@ -1,0 +1,426 @@
+-- Services
+local ss = game:GetService('ServerStorage')
+
+-- Models
+local model = script.Parent
+local board = model.Board
+local blackParts = model.Black
+local whiteParts = model.White
+local altPieces = ss:WaitForChild('AlternativePieces')
+local KingHighlights = model:WaitForChild('KingHighlights')   -- highlight object for king danger
+
+-- Properties
+local pawnsMoved = {}       -- Tracks if pawn has moved
+local pieceMoves = {}       -- Stores possible moves for each piece
+local piecePart = {}        -- Stores the tile under each piece
+local TileCache = {}        -- Maps tiles to pieces
+local MoveVisuals = {}      -- Stores move highlights and click detectors
+local Turn = false           -- false = white's turn, true = black's turn
+local selectedPiece = nil
+
+-- Raycast params
+local boardparams = RaycastParams.new()
+boardparams.FilterType = Enum.RaycastFilterType.Include
+boardparams.FilterDescendantsInstances = {board}
+
+-- ===========================
+-- Tile / Piece helpers
+-- ===========================
+function UpdateTileCache()
+	TileCache = {}
+	for piece, tile in pairs(piecePart) do
+		if tile then TileCache[tile] = piece end
+	end
+end
+
+local function ClearMoveVisuals()
+	for _, v in ipairs(MoveVisuals) do
+		if v then v:Destroy() end
+	end
+	MoveVisuals = {}
+end
+
+function GetTileUnderPiece(Piece)
+	local raycastResult = workspace:Raycast(Piece:GetPivot().Position, -Piece:GetPivot().UpVector*25, boardparams)
+	if raycastResult then
+		piecePart[Piece] = raycastResult.Instance
+		TileCache[raycastResult.Instance] = Piece
+		return raycastResult.Instance
+	end
+end
+
+function IsTileBlocked(Tile, Piece)
+	if not Tile then return false end
+	local occupier = TileCache[Tile]
+	if occupier then
+		-- blocked if occupier is on same team
+		if occupier.Parent == Piece.Parent then return true end
+	end
+	return false
+end
+
+function GetCFrameFromTile(Tile, Piece)
+	local cf, size = Piece:GetBoundingBox()
+	local ycalculated = Tile.Size.Y/2 + size.Y/2
+	return CFrame.new(Tile.Position) * CFrame.new(0, ycalculated, 0) * CFrame.Angles(0, math.rad(Piece.Hitbox.Orientation.Y), 0)
+end
+
+-- ===========================
+-- Move generation
+-- ===========================
+function GetTilesInLine(StartingTile, Direction, MaxTiles, Piece, Skip)
+	local tiles = {}
+	local currentTile = StartingTile
+	MaxTiles = MaxTiles or math.huge
+	for i = 1, MaxTiles do
+		if not currentTile then break end
+		local cframe = CFrame.new(currentTile.Position, currentTile.Position + Direction) * CFrame.new(0,0,-2) + Vector3.new(0, 10, 0)
+		local raycastResult = workspace:Raycast(cframe.Position, -cframe.UpVector * 50, boardparams)
+		if not raycastResult then break end
+		local nextTile = raycastResult.Instance
+		-- blocked if friendly piece is there
+		if IsTileBlocked(nextTile, Piece) and not Skip then break end
+		table.insert(tiles, nextTile)
+		-- stop if enemy piece is there (can capture, then stop)
+		local occupier = TileCache[nextTile]
+		if occupier and occupier.Parent ~= Piece.Parent and not Skip then break end
+		currentTile = nextTile
+	end
+	return tiles
+end
+
+function GetPawnForwardTiles(Piece)
+	local tiles = {}
+	local startTile = piecePart[Piece] or GetTileUnderPiece(Piece)
+	if not startTile then return tiles end
+	local forward = Piece.PrimaryPart.CFrame.LookVector
+	local maxSteps = pawnsMoved[Piece] and 1 or 2
+	for step = 1, maxSteps do
+		local nextTile = GetTilesInLine(startTile, forward, step, Piece)[step]
+		if not nextTile or TileCache[nextTile] then break end
+		table.insert(tiles, nextTile)
+	end
+	return tiles
+end
+
+function GetPawnAttackTiles(Piece)
+	local tiles = {}
+	local startTile = piecePart[Piece] or GetTileUnderPiece(Piece)
+	if not startTile then return tiles end
+	local cf = Piece.PrimaryPart.CFrame
+	for _, dir in ipairs({(cf.LookVector + cf.RightVector)*5, (cf.LookVector - cf.RightVector)*5}) do
+		local nextTile = GetTilesInLine(startTile, dir, 1, Piece)[1]
+		if nextTile and TileCache[nextTile] and TileCache[nextTile].Parent ~= Piece.Parent then
+			table.insert(tiles, nextTile)
+		end
+	end
+	return tiles
+end
+
+function GetKnightMoves(StartingTile, Knight)
+	local KnightCFrame = Knight.PrimaryPart.CFrame
+	local tiles = {}
+	local used = {}
+	local forward = KnightCFrame.LookVector
+	local right = KnightCFrame.RightVector
+	local longDirs = {forward,-forward, right, -right}
+	for _, longDir in longDirs do
+		local line = GetTilesInLine(StartingTile, longDir, 1, Knight, true)
+		local step2 = line[1]
+		if not step2 then continue end
+		local newCFR = CFrame.new(step2.Position, step2.Position + longDir)
+		local forward = newCFR.LookVector
+		local right = newCFR.RightVector
+		local diagonalDirs = {forward + right, forward - right}
+		for _, dir in ipairs(diagonalDirs) do
+			local step1 = GetTilesInLine(step2, dir, 1, Knight)[1]
+			if step1 and step1 ~= step2 then
+				table.insert(tiles, step1)
+			end
+		end
+	end
+	return tiles
+end
+
+function GetAllTiles(Piece)
+	local startTile = piecePart[Piece] or GetTileUnderPiece(Piece)
+	if not startTile then return {} end
+	local tiles = {}
+	local cf = Piece.PrimaryPart.CFrame
+
+	local function AppendTiles(list)
+		for _, tile in ipairs(list) do
+			if IsTileBlocked(tile, Piece) then break end
+			table.insert(tiles, tile)
+		end
+	end
+
+	if Piece.Name == "Pawn" then
+		AppendTiles(GetPawnForwardTiles(Piece))
+		AppendTiles(GetPawnAttackTiles(Piece))
+	elseif Piece.Name == "Bishop" then
+		for _, dir in ipairs({cf.LookVector + cf.RightVector, cf.LookVector - cf.RightVector}) do
+			AppendTiles(GetTilesInLine(startTile, dir, nil, Piece))
+			AppendTiles(GetTilesInLine(startTile, -dir, nil, Piece))
+		end
+	elseif Piece.Name == "Rook" then
+		for _, dir in ipairs({cf.LookVector, cf.RightVector}) do
+			AppendTiles(GetTilesInLine(startTile, dir, nil, Piece))
+			AppendTiles(GetTilesInLine(startTile, -dir, nil, Piece))
+		end
+	elseif Piece.Name == "Queen" then
+		for _, dir in ipairs({cf.LookVector, cf.RightVector, cf.LookVector + cf.RightVector, cf.LookVector - cf.RightVector}) do
+			AppendTiles(GetTilesInLine(startTile, dir, nil, Piece))
+			AppendTiles(GetTilesInLine(startTile, -dir, nil, Piece))
+		end
+	elseif Piece.Name == "King" then
+		for _, dir in ipairs({cf.LookVector, cf.RightVector, cf.LookVector + cf.RightVector, cf.LookVector - cf.RightVector}) do
+			AppendTiles(GetTilesInLine(startTile, dir, 1, Piece))
+			AppendTiles(GetTilesInLine(startTile, -dir, 1, Piece))
+		end
+	elseif Piece.Name == "Knight" then
+		return GetKnightMoves(startTile, Piece)
+	end
+	return tiles
+end
+
+-- ===========================
+-- King / Danger
+-- ===========================
+function IsKingInDanger(simTile)
+	local parent = Turn and blackParts or whiteParts
+	local king = parent.King
+	local kingTile = simTile or piecePart[king]
+	if not kingTile then return false end
+	for piece, _ in pairs(piecePart) do
+		if piece.Parent == parent then continue end
+		local moves = piece.Name == "Pawn" and GetPawnAttackTiles(piece) or GetAllTiles(piece)
+		for _, tile in ipairs(moves) do
+			if tile == kingTile then print('still in danger') return true end
+		end
+	end
+	return false
+end
+
+-- Highlights king if in danger or checkmate
+function UpdateKingHighlight()
+	local parent = Turn and blackParts or whiteParts
+	local king = parent.King
+	KingHighlights:ClearAllChildren()
+	local highlight = Instance.new("Highlight")
+	highlight.Adornee = GetTileUnderPiece(king)
+	highlight.DepthMode = Enum.HighlightDepthMode.Occluded
+	local a, b = Checkmate()
+	if a and not b then
+		highlight.FillColor = Color3.fromRGB(255, 255, 0) -- yellow for checkmate
+		highlight.OutlineColor = Color3.fromRGB(200, 200, 0)
+	elseif IsKingInDanger() then
+		highlight.FillColor = Color3.fromRGB(255, 0, 0) -- red for danger
+		highlight.OutlineColor = Color3.fromRGB(150, 0, 0)
+	elseif b and not a then
+		highlight.FillColor = Color3.fromRGB(158, 158, 158) -- grey for stalemate
+		highlight.OutlineColor = Color3.fromRGB(85, 85, 85)
+		
+		local highlight = Instance.new("Highlight")
+		highlight.Adornee = GetTileUnderPiece(not Turn and blackParts.King or whiteParts.King)
+		highlight.DepthMode = Enum.HighlightDepthMode.Occluded
+		highlight.Parent = KingHighlights
+		highlight.FillColor = Color3.fromRGB(158, 158, 158) -- grey for stalemate
+		highlight.OutlineColor = Color3.fromRGB(85, 85, 85)
+	else
+		highlight:Destroy()
+		return
+	end
+	highlight.Parent = KingHighlights
+end
+
+function FilterDangerousMoves(piece)
+	local parent = Turn and blackParts or whiteParts
+	local moves = pieceMoves[piece]
+	if not moves then return {} end
+	local safeMoves = {}
+	for _, targetTile in ipairs(moves.CanDo) do
+		local oldTile = piecePart[piece]
+		local capturedPiece
+		for other, t in pairs(piecePart) do
+			if t == targetTile and other.Parent ~= parent then capturedPiece = other break end
+		end
+		piecePart[piece] = targetTile
+		if capturedPiece then piecePart[capturedPiece] = nil end
+		local kingTile = (piece == parent.King) and targetTile or piecePart[parent.King]
+		UpdateTileCache()
+		if not IsKingInDanger(kingTile) then table.insert(safeMoves, targetTile) end
+		piecePart[piece] = oldTile
+		if capturedPiece then piecePart[capturedPiece] = targetTile end
+		UpdateTileCache()
+	end
+	return safeMoves
+end
+
+function FilterAllMoves()
+	for piece, _ in pairs(pieceMoves) do
+		if piece.Parent == (Turn and blackParts or whiteParts) then
+			pieceMoves[piece].CanDo = FilterDangerousMoves(piece)
+		end
+	end
+end
+
+function CanAnyPieceSaveKing()
+	local parent = Turn and blackParts or whiteParts
+	local king = parent.King
+	for piece, _ in pairs(piecePart) do
+		if piece.Parent ~= parent then continue end
+		UpdateAllPieceMoves()
+		local moves = pieceMoves[piece]
+		if not moves then continue end
+		for _, targetTile in ipairs(moves.CanDo) do
+			local oldTile = piecePart[piece]
+			local capturedPiece
+			for other, t in pairs(piecePart) do
+				if t == targetTile and other.Parent ~= parent then capturedPiece = other break end
+			end
+			piecePart[piece] = targetTile
+			if capturedPiece then piecePart[capturedPiece] = nil end
+			local kingTile = (piece == king) and targetTile or piecePart[king]
+			UpdateTileCache()
+			local safe = not IsKingInDanger(kingTile)
+			piecePart[piece] = oldTile
+			if capturedPiece then piecePart[capturedPiece] = targetTile end
+			UpdateTileCache()
+			if safe then return true end
+		end
+	end
+	return false
+end
+
+function GetCountOfMoves()
+	local count=0
+	local parent = Turn and blackParts or whiteParts
+	for piece, moves in pairs(pieceMoves) do
+		if piece.Parent ~= parent then continue end
+		count += #moves.CanDo
+	end
+	return count
+end
+
+function Checkmate()
+	if GetCountOfMoves() == 0 and not IsKingInDanger() then return false,true end
+	if GetCountOfMoves() > 0 and not IsKingInDanger() then return false end
+	if CanAnyPieceSaveKing() then return false end
+	return true
+end
+
+function IsPawnOnLastRank(pawn)
+	local tile = piecePart[pawn]
+	if not tile then return false end
+	local forward = pawn.PrimaryPart.CFrame.LookVector
+	local ray = workspace:Raycast(tile.Position, forward * 25, boardparams)
+	return ray == nil
+end
+
+function TransformPawn(pawn)
+	local parent = pawn.Parent
+	local tile = piecePart[pawn]
+	if not tile then return end
+	local newPiece = altPieces:FindFirstChild(parent.Name.."Queen"):Clone()
+	newPiece.Parent = parent
+	newPiece:PivotTo(GetCFrameFromTile(tile, newPiece))
+	piecePart[pawn] = nil
+	pieceMoves[pawn] = nil
+	pawnsMoved[pawn] = nil
+	pawn:Destroy()
+	piecePart[newPiece] = tile
+	UpdateAllPieceMoves()
+	return newPiece
+end
+
+function UpdateAllPieceMoves()
+	table.clear(pieceMoves)
+	UpdateTileCache()
+	for piece, tile in pairs(piecePart) do
+		if not tile then continue end
+		pieceMoves[piece] = { CanDo = GetAllTiles(piece) }
+	end
+end
+
+function HandleClickers() -- disable clicks on opponent's pieces
+	for _, team in ipairs({blackParts:GetChildren(), whiteParts:GetChildren()}) do
+		for _, piece in ipairs(team) do
+			local detector = piece:FindFirstChildWhichIsA('ClickDetector')
+			if detector then
+				local parent = Turn and blackParts or whiteParts
+				if piece.Parent ~= parent then
+					detector.MaxActivationDistance = 0
+					continue
+				else
+					detector.MaxActivationDistance = 32
+				end
+			end
+		end
+	end
+end
+
+function SelectPiece(piece)
+	local parent = Turn and blackParts or whiteParts
+	if piece.Parent ~= parent then return end
+	ClearMoveVisuals()
+	selectedPiece = piece
+	local legal = FilterDangerousMoves(piece)
+	for _, tile in ipairs(legal) do
+		local isCapture, captured
+		for other, t in pairs(piecePart) do
+			if t == tile and other.Parent ~= parent then isCapture=true; captured=other break end
+		end
+		local highlight = Instance.new("Highlight")
+		highlight.Adornee = tile
+		highlight.DepthMode = Enum.HighlightDepthMode.Occluded
+		if isCapture then
+			highlight.FillColor = Color3.fromRGB(200,40,40)
+			highlight.OutlineColor = Color3.fromRGB(120,0,0)
+		else
+			highlight.FillColor = Color3.fromRGB(40,200,170)
+			highlight.OutlineColor = Color3.fromRGB(0,120,90)
+		end
+		highlight.Parent = tile
+		table.insert(MoveVisuals, highlight)
+		local click = Instance.new("ClickDetector")
+		click.MaxActivationDistance = 32
+		click.Parent = tile
+		table.insert(MoveVisuals, click)
+		click.MouseClick:Connect(function()
+			ClearMoveVisuals()
+			if isCapture and captured then
+				piecePart[captured] = nil
+				captured:Destroy()
+			end
+			piecePart[piece] = tile
+			piece:PivotTo(GetCFrameFromTile(tile, piece))
+			pawnsMoved[piece] = true
+			if piece.Name == "Pawn" and IsPawnOnLastRank(piece) then TransformPawn(piece) end
+			Turn = not Turn
+			HandleClickers()
+			UpdateKingHighlight()
+			UpdateAllPieceMoves()
+			FilterAllMoves()
+		end)
+	end
+end
+
+-- ===========================
+-- Initialize pieces
+-- ===========================
+for _, team in ipairs({blackParts:GetChildren(), whiteParts:GetChildren()}) do
+	for _, piece in ipairs(team) do
+		GetTileUnderPiece(piece)
+		local detector = piece:FindFirstChildWhichIsA('ClickDetector')
+		HandleClickers()
+		if detector then
+			detector.MouseClick:Connect(function()
+				SelectPiece(piece)
+			end)
+		end
+	end
+end
+
+UpdateAllPieceMoves()
+FilterAllMoves()
